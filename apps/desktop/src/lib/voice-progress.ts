@@ -82,6 +82,17 @@ export function voiceAsideNote(transcript: string): string {
   )
 }
 
+/** What the running turn is told when the user says something to a live voice mid-task that the
+ *  voice did not hand off: it already answered them, so Hermes only applies a change to the task. */
+export function voiceLiveAsideNote(transcript: string): string {
+  return (
+    `${VOICE_ASIDE_OPENING}${transcript.replace(/\s+/g, ' ').trim()}". ` +
+    'The voice already replied to them aloud, so do not answer it or mention it. If it swaps, ' +
+    'corrects or adds to part of the task, do the task as changed: what they replaced is dropped ' +
+    'from the work and from the answer. Otherwise carry on as you were.]'
+  )
+}
+
 /** A user row that is an aside note: one the turn could not take any more (it was already
  *  finishing), so the gateway ran it as its own follow-up turn. It continues the voice turn that
  *  was running; it does not start a new one. */

@@ -13,7 +13,13 @@ import {
 } from '@/lib/spoken-reply'
 import { CONVERSATION_LEASE, READ_ALOUD_LEASE, syncTtsLease } from '@/lib/tts-lease'
 import { isLiveEngineMode, type LiveEngineMode } from '@/lib/voice-live'
-import { isVoiceAsideNote, voiceAsideNote, type VoiceToolActivity, type VoiceTurnProgress } from '@/lib/voice-progress'
+import {
+  isVoiceAsideNote,
+  voiceAsideNote,
+  voiceLiveAsideNote,
+  type VoiceToolActivity,
+  type VoiceTurnProgress
+} from '@/lib/voice-progress'
 import { clearWakeIndicator, syncWakeIndicatorWithVoice } from '@/lib/wake-indicator'
 import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversationStart } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
@@ -312,6 +318,7 @@ export function useComposerVoice({
     consumePendingResponse,
     enabled: voiceConversationActive && activeLiveMode !== null,
     mode: activeLiveMode ?? 'gpt-live',
+    onAside: onSteerHidden ? text => onSteerHidden(voiceLiveAsideNote(text)) : undefined,
     onFatalError: () => setVoiceConversationActive(false),
     onInterrupt,
     onStopWord: () => setVoiceConversationActive(false),
