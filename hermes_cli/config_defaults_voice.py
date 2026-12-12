@@ -9,6 +9,8 @@ VOICE_DEFAULTS = {
     #                 ($0.05/min voice layer billing)
     #   grok-live   — xAI Grok Voice speech-to-speech over WebSocket; needs an xAI credential
     #   gemini-live — Google Gemini Live speech-to-speech over WebSocket; needs a Gemini API key
+    #   elevenlabs-live — ElevenLabs Realtime speech-to-speech over WebSocket; needs an ElevenLabs
+    #                 API key ($0.08/min + model tokens, from the plan's credits); never picked by auto
     # A live engine answers small talk, general knowledge and arithmetic itself and hands real
     # work (tools, files, accounts, current information) to Hermes, which answers with the model
     # and tools you have selected. Existing configs keep "chained" (config migration v58).
@@ -38,6 +40,13 @@ VOICE_DEFAULTS = {
         "google_search": False,
         "turn_detection": "balanced",  # patient | balanced | snappy
         # optional "api_key" key overrides GEMINI_LIVE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY
+    },
+    "elevenlabs_live": {
+        "model": "eleven_realtime_v1_mini",  # eleven_realtime_v1_mini | eleven_realtime_v1_max
+        "voice": "brian",  # an ElevenLabs Realtime voice name
+        # Extra sentences appended to the ElevenLabs voice persona (tone, pacing, language).
+        "instructions": "",
+        # optional "api_key" overrides ELEVENLABS_API_KEY for this mode only
     },
     "record_key": "ctrl+b",
     "submit_mode": "direct",  # TUI: direct submits immediately; draft = editable transcript

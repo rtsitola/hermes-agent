@@ -15,29 +15,73 @@ import {
 import { takeLiveGrant } from './voice-live-grant'
 
 /**
- * Grok Voice: xAI's realtime speech-to-speech model as the voice of Hermes.
+ * The OpenAI-Realtime-shaped WebSocket engines as the voice of Hermes: Grok
+ * Voice (xAI) and ElevenLabs Realtime, one transport and one row per vendor.
  *
  * The gateway mints a short-lived client secret and builds the
  * `session.update` (persona, the shared ask/steer/cancel hand-off tools, VAD,
- * audio formats) — `speech/voice/grok_live.py`, via `voice-live-grant.ts` so a
- * prewarmed grant is used when there is one. This module owns the transport:
- * the WebSocket (the token rides the subprotocol: browsers cannot set upgrade
- * headers), 16 kHz PCM16 mic frames, 24 kHz PCM16 playback with barge-in
- * flush, transcripts, and tool calls turned into Hermes delegations.
+ * audio formats) — `speech/voice/grok_live.py` / `elevenlabs_live.py`, via
+ * `voice-live-grant.ts` so a prewarmed grant is used when there is one. This
+ * module owns the transport: the WebSocket (the token rides the subprotocol:
+ * browsers cannot set upgrade headers), PCM16 mic frames, 24 kHz PCM16
+ * playback with barge-in flush, transcripts, and tool calls turned into
+ * Hermes delegations.
  *
- * Hermes' streamed reply is spoken with `force_message` — the exact text, no
- * second model pass — so the first sentence plays as soon as it lands.
- * Salvaged from #163685 (Jaaneek) and #111940 (pswong661-eng).
+ * Hermes' streamed reply is spoken sentence by sentence, one at a time: xAI
+ * takes the exact text as a `force_message` (no second model pass); ElevenLabs
+ * has no such item, so each sentence is a marked line the model is asked to
+ * say word for word. Grok salvaged from #163685 (Jaaneek) and #111940
+ * (pswong661-eng).
  */
 
-interface GrokGrant extends Record<string, unknown> {
+export type RealtimeSocketEngine = 'elevenlabs-live' | 'grok-live'
+
+interface RealtimeSocketVendor {
+  label: string
+  inputSampleRate: number
+  /** WebSocket subprotocols carrying the minted secret. */
+  protocols: (token: string) => string[]
+  /** The client events that make the voice say `text` (the reply's next sentence). */
+  sayEvents: (text: string) => Array<Record<string, unknown>>
+}
+
+function systemItem(text: string): Record<string, unknown> {
+  return {
+    item: { content: [{ text, type: 'input_text' }], role: 'system', type: 'message' },
+    type: 'conversation.item.create'
+  }
+}
+
+export const REALTIME_SOCKET_VENDORS: Readonly<Record<RealtimeSocketEngine, RealtimeSocketVendor>> = {
+  // https://elevenlabs.io/docs/eleven-agents/guides/openai-realtime-compatibility — the OpenAI
+  // Realtime SDK's browser auth: the secret in an `openai-insecure-api-key.` subprotocol.
+  'elevenlabs-live': {
+    inputSampleRate: 24_000,
+    label: 'ElevenLabs',
+    protocols: token => ['realtime', `openai-insecure-api-key.${token}`],
+    sayEvents: text => [systemItem(`[Say to the user] ${text}`), { type: 'response.create' }]
+  },
+  'grok-live': {
+    inputSampleRate: 16_000,
+    label: 'Grok Voice',
+    protocols: token => [`xai-client-secret.${token}`],
+    sayEvents: text => [
+      {
+        item: { content: [{ text, type: 'output_text' }], interruptible: true, role: 'assistant', type: 'force_message' },
+        type: 'conversation.item.create'
+      }
+    ]
+  }
+}
+
+interface RealtimeGrant extends Record<string, unknown> {
   greeting?: string
   session_update?: Record<string, unknown>
   token?: string
   url?: string
 }
 
-interface GrokServerEvent {
+interface RealtimeServerEvent {
   type?: string
   delta?: string
   audio?: string
@@ -50,17 +94,16 @@ interface GrokServerEvent {
   message?: unknown
 }
 
-const INPUT_SAMPLE_RATE = 16_000
 const OUTPUT_SAMPLE_RATE = 24_000
 /** ~100 ms per append (xAI guidance). */
-const MIC_FRAME_SAMPLES = 1_600
+const MIC_FRAME_MS = 100
 const PENDING_FRAME_LIMIT = 50
 const CONNECT_TIMEOUT_MS = 15_000
 const WS_OPEN = 1
 /** A tool-call response whose transcript has fewer words than this did not acknowledge the hand-off. */
 const SPOKEN_ACK_MIN_WORDS = 2
-// A forced message that never starts (dropped server-side) must not hold the queue.
-const FORCED_MESSAGE_START_MS = 2_500
+// A spoken sentence that never starts (dropped server-side) must not hold the queue.
+const SPOKEN_LINE_START_MS = 2_500
 
 type ToolAction = NonNullable<VoiceLiveDelegationOptions['action']>
 
@@ -84,8 +127,8 @@ function parseArgs(raw: unknown): Record<string, unknown> {
   }
 }
 
-function errorText(event: GrokServerEvent): string {
-  const detail = event.error ?? event.message ?? 'Grok Voice error'
+function errorText(event: RealtimeServerEvent, label: string): string {
+  const detail = event.error ?? event.message ?? `${label} error`
 
   if (typeof detail === 'string') {
     return detail
@@ -96,7 +139,9 @@ function errorText(event: GrokServerEvent): string {
   return typeof message === 'string' ? message : JSON.stringify(detail)
 }
 
-export class GrokLiveSession implements VoiceLiveTransport {
+export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+  private readonly engine: RealtimeSocketEngine
+  private readonly vendor: RealtimeSocketVendor
   private readonly handlers: VoiceLiveHandlers
   private readonly owner: null | OwnerScope
   private socket: null | WebSocket = null
@@ -118,13 +163,15 @@ export class GrokLiveSession implements VoiceLiveTransport {
   private abortHandshake: (() => void) | null = null
   private responseActive = false
   private readonly speechQueue: string[] = []
-  private forcedStartTimer: number | undefined = undefined
+  private spokenStartTimer: number | undefined = undefined
   /** Sent once the response in progress is done: xAI refuses a second response while one runs. */
   private readonly afterResponse: Array<() => void> = []
   sessionId: null | string = null
   activeDelegationId: null | string = null
 
-  constructor(handlers: VoiceLiveHandlers, owner: null | OwnerScope = null) {
+  constructor(engine: RealtimeSocketEngine, handlers: VoiceLiveHandlers, owner: null | OwnerScope = null) {
+    this.engine = engine
+    this.vendor = REALTIME_SOCKET_VENDORS[engine]
     this.handlers = handlers
     this.owner = owner
   }
@@ -139,7 +186,7 @@ export class GrokLiveSession implements VoiceLiveTransport {
 
   async start(history: LiveHistoryMessage[]): Promise<void> {
     if (this.socket || this.startedAt) {
-      throw new Error('Grok Voice session already started')
+      throw new Error(`${this.vendor.label} session already started`)
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -148,7 +195,7 @@ export class GrokLiveSession implements VoiceLiveTransport {
 
     this.startedAt = Date.now()
     // Mint (or take the prewarmed grant) while the mic opens.
-    const grant = takeLiveGrant<GrokGrant>('grok-live', this.owner, history)
+    const grant = takeLiveGrant<RealtimeGrant>(this.engine, this.owner, history)
     grant.catch(() => undefined)
 
     try {
@@ -163,11 +210,11 @@ export class GrokLiveSession implements VoiceLiveTransport {
       }
 
       if (!minted.token || !minted.url || !minted.session_update) {
-        throw new Error('Grok Voice session creation failed')
+        throw new Error(`${this.vendor.label} session creation failed`)
       }
 
       this.greeting = typeof minted.greeting === 'string' ? minted.greeting.trim() : ''
-      this.sessionId = `grok_${this.startedAt}`
+      this.sessionId = `${this.engine}_${this.startedAt}`
       await this.openSocket(minted.url, minted.token, minted.session_update)
     } catch (error) {
       this.teardown()
@@ -183,20 +230,20 @@ export class GrokLiveSession implements VoiceLiveTransport {
 
   private openSocket(url: string, token: string, sessionUpdate: Record<string, unknown>): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(url, [`xai-client-secret.${token}`])
+      const socket = new WebSocket(url, this.vendor.protocols(token))
       this.socket = socket
       let opened = false
 
       const timer = globalThis.setTimeout(() => {
         if (!opened) {
-          reject(new Error('Grok Voice did not answer the call in time.'))
+          reject(new Error(`${this.vendor.label} did not answer the call in time.`))
         }
       }, CONNECT_TIMEOUT_MS)
 
       // teardown() detaches onclose, so a hangup mid-handshake settles the open here.
       this.abortHandshake = () => {
         globalThis.clearTimeout(timer)
-        reject(new Error('Grok Voice call closed while connecting.'))
+        reject(new Error(`${this.vendor.label} call closed while connecting.`))
       }
 
       // Attached before open: the server can send events during the handshake.
@@ -217,14 +264,14 @@ export class GrokLiveSession implements VoiceLiveTransport {
       socket.onerror = () => {
         if (!opened) {
           globalThis.clearTimeout(timer)
-          reject(new Error('Could not connect to Grok Voice.'))
+          reject(new Error(`Could not connect to ${this.vendor.label}.`))
         }
       }
       socket.onclose = event => {
         globalThis.clearTimeout(timer)
 
         if (!opened) {
-          reject(new Error(event.reason || 'Grok Voice closed the call during setup.'))
+          reject(new Error(event.reason || `${this.vendor.label} closed the call during setup.`))
 
           return
         }
@@ -246,9 +293,9 @@ export class GrokLiveSession implements VoiceLiveTransport {
 
   // ── Server events ─────────────────────────────────────────────────────────
 
-  private readonly eventHandlers: Readonly<Record<string, (event: GrokServerEvent) => void>> = {
+  private readonly eventHandlers: Readonly<Record<string, (event: RealtimeServerEvent) => void>> = {
     'conversation.item.input_audio_transcription.completed': event => this.onUserTranscript(event),
-    error: event => this.handlers.onError(errorText(event), false),
+    error: event => this.handlers.onError(errorText(event, this.vendor.label), false),
     'input_audio_buffer.speech_started': () => {
       this.flushPlayback()
       this.handlers.onUserSpeaking?.(true)
@@ -272,10 +319,10 @@ export class GrokLiveSession implements VoiceLiveTransport {
       return
     }
 
-    let event: GrokServerEvent
+    let event: RealtimeServerEvent
 
     try {
-      event = JSON.parse(data) as GrokServerEvent
+      event = JSON.parse(data) as RealtimeServerEvent
     } catch {
       return
     }
@@ -295,7 +342,7 @@ export class GrokLiveSession implements VoiceLiveTransport {
     }
   }
 
-  private onUserTranscript(event: GrokServerEvent): void {
+  private onUserTranscript(event: RealtimeServerEvent): void {
     // Interim results repeat the same utterance; only the final one counts.
     if (event.status !== 'in_progress') {
       this.pushTranscript('user', event.transcript)
@@ -333,11 +380,11 @@ export class GrokLiveSession implements VoiceLiveTransport {
 
   private onResponseDone(): void {
     this.responseActive = false
-    window.clearTimeout(this.forcedStartTimer)
+    window.clearTimeout(this.spokenStartTimer)
     const queued = this.speechQueue.shift()
 
     if (queued) {
-      this.sendForcedMessage(queued)
+      this.sendSpokenLine(queued)
 
       return
     }
@@ -358,7 +405,7 @@ export class GrokLiveSession implements VoiceLiveTransport {
     }
   }
 
-  private onToolCall(event: GrokServerEvent): void {
+  private onToolCall(event: RealtimeServerEvent): void {
     const tool = TOOL_ACTIONS[String(event.name ?? '')]
     const callId = String(event.call_id ?? '')
 
@@ -405,8 +452,8 @@ export class GrokLiveSession implements VoiceLiveTransport {
     })
   }
 
-  /** Exact text in the voice, no model pass (xAI `force_message`). */
-  /** A forced message cuts off the one still being spoken, so each waits for the last to finish. */
+  /** The reply's next sentence in the voice. A new one cuts off the one still being spoken (xAI
+   *  `force_message`; a second response is refused while one runs), so each waits for the last. */
   private speakVerbatim(text: string): void {
     const trimmed = text.trim()
 
@@ -420,36 +467,28 @@ export class GrokLiveSession implements VoiceLiveTransport {
       return
     }
 
-    this.sendForcedMessage(trimmed)
+    this.sendSpokenLine(trimmed)
   }
 
-  private sendForcedMessage(text: string): void {
+  private sendSpokenLine(text: string): void {
     // response.created marks it active; until then nothing else may start speaking over it.
     // The never-started check reads this message's words, not the last reply's.
     this.responseActive = true
     this.responseTranscript = ''
-    window.clearTimeout(this.forcedStartTimer)
-    this.forcedStartTimer = window.setTimeout(() => {
+    window.clearTimeout(this.spokenStartTimer)
+    this.spokenStartTimer = window.setTimeout(() => {
       if (!this.responseTranscript) {
         this.onResponseDone()
       }
-    }, FORCED_MESSAGE_START_MS)
-    this.send({
-      item: {
-        content: [{ text, type: 'output_text' }],
-        interruptible: true,
-        role: 'assistant',
-        type: 'force_message'
-      },
-      type: 'conversation.item.create'
-    })
+    }, SPOKEN_LINE_START_MS)
+
+    for (const event of this.vendor.sayEvents(text)) {
+      this.send(event)
+    }
   }
 
   private systemNote(text: string): void {
-    this.send({
-      item: { content: [{ text, type: 'input_text' }], role: 'system', type: 'message' },
-      type: 'conversation.item.create'
-    })
+    this.send(systemItem(text))
   }
 
   // ── Audio ─────────────────────────────────────────────────────────────────
@@ -463,7 +502,9 @@ export class GrokLiveSession implements VoiceLiveTransport {
       return
     }
 
-    const context = new AudioContext({ sampleRate: INPUT_SAMPLE_RATE })
+    const inputRate = this.vendor.inputSampleRate
+    const frameSamples = (inputRate * MIC_FRAME_MS) / 1_000
+    const context = new AudioContext({ sampleRate: inputRate })
     this.micContext = context
     const source = context.createMediaStreamSource(this.micStream)
     const node = context.createScriptProcessor(4096, 1, 1)
@@ -471,15 +512,15 @@ export class GrokLiveSession implements VoiceLiveTransport {
     let carry = new Float32Array(0)
 
     node.onaudioprocess = event => {
-      const input = resampleLinear(event.inputBuffer.getChannelData(0), context.sampleRate, INPUT_SAMPLE_RATE)
+      const input = resampleLinear(event.inputBuffer.getChannelData(0), context.sampleRate, inputRate)
       const merged = new Float32Array(carry.length + input.length)
       merged.set(carry)
       merged.set(input, carry.length)
       let offset = 0
 
-      while (merged.length - offset >= MIC_FRAME_SAMPLES) {
-        this.emitFrame(merged.subarray(offset, offset + MIC_FRAME_SAMPLES))
-        offset += MIC_FRAME_SAMPLES
+      while (merged.length - offset >= frameSamples) {
+        this.emitFrame(merged.subarray(offset, offset + frameSamples))
+        offset += frameSamples
       }
 
       carry = merged.slice(offset)
@@ -508,7 +549,7 @@ export class GrokLiveSession implements VoiceLiveTransport {
     }
   }
 
-  private onAudio(event: GrokServerEvent): void {
+  private onAudio(event: RealtimeServerEvent): void {
     const b64 = event.delta ?? event.audio
 
     if (!b64 || typeof AudioContext === 'undefined') {

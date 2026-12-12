@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { GrokLiveSession } from './grok-live'
+import { type RealtimeSocketEngine, RealtimeSocketLiveSession } from './realtime-socket-live'
 import type { VoiceLiveHandlers } from './voice-live'
 import { clearLiveGrants } from './voice-live-grant'
 
-// What the Grok Voice adapter puts on the wire: the server-built session.update
-// verbatim (that is where the delegation policy and tools travel), the greeting,
-// and tool calls turned into Hermes delegations with Hermes' reply spoken as-is.
+// What the realtime-socket adapter (Grok Voice, ElevenLabs) puts on the wire: the
+// server-built session.update verbatim (that is where the delegation policy and
+// tools travel), the greeting, and tool calls turned into Hermes delegations with
+// Hermes' reply spoken one sentence at a time.
 
 class FakeSocket {
   static instances: FakeSocket[] = []
@@ -71,8 +72,8 @@ function handlers() {
   }
 }
 
-async function connect(h = handlers()) {
-  const session = new GrokLiveSession(h)
+async function connect(h = handlers(), engine: RealtimeSocketEngine = 'grok-live') {
+  const session = new RealtimeSocketLiveSession(engine, h)
   const started = session.start([])
   await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1))
   const socket = FakeSocket.instances[0]
@@ -103,7 +104,7 @@ afterEach(() => {
   Reflect.deleteProperty(window.navigator, 'mediaDevices')
 })
 
-describe('GrokLiveSession', () => {
+describe('RealtimeSocketLiveSession (Grok Voice)', () => {
   it('dials with the minted token and sends the server-built session.update first', async () => {
     const api = installApi()
     const { session, socket } = await connect()
@@ -255,7 +256,7 @@ describe('GrokLiveSession', () => {
 
     try {
       installApi('')
-      const session = new GrokLiveSession(handlers())
+      const session = new RealtimeSocketLiveSession('grok-live', handlers())
       const started = session.start([])
       await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1))
       const socket = FakeSocket.instances[0]
@@ -281,7 +282,7 @@ describe('GrokLiveSession', () => {
 
   it('a hangup during the handshake settles start instead of hanging it', async () => {
     installApi('')
-    const session = new GrokLiveSession(handlers())
+    const session = new RealtimeSocketLiveSession('grok-live', handlers())
     let settled = false
     const started = session.start([]).then(
       () => (settled = true),
@@ -293,5 +294,45 @@ describe('GrokLiveSession', () => {
     await vi.waitFor(() => expect(settled).toBe(true), { timeout: 1_000 })
     await started
     expect(session.connected).toBe(false)
+  })
+})
+
+describe('RealtimeSocketLiveSession (ElevenLabs)', () => {
+  // ElevenLabs speaks the OpenAI Realtime protocol: the browser authenticates the way the OpenAI
+  // SDK does, and with no force_message each reply sentence is a marked line plus one response.
+  const said = (socket: FakeSocket) =>
+    socket.sent
+      .filter(event => (event.item as { role?: string } | undefined)?.role === 'system')
+      .map(event => ((event.item as { content: Array<{ text: string }> }).content[0] ?? { text: '' }).text)
+      .filter(text => text.startsWith('[Say to the user] '))
+
+  it('dials with the OpenAI-Realtime subprotocols and mints for its own engine', async () => {
+    const api = installApi('')
+    const { session, socket } = await connect(handlers(), 'elevenlabs-live')
+
+    expect(api.mock.calls[0][0]).toMatchObject({ body: { engine: 'elevenlabs-live' } })
+    expect(socket.protocols).toEqual(['realtime', 'openai-insecure-api-key.ephemeral-xai'])
+    expect(socket.sent[0]).toEqual(SESSION_UPDATE)
+    session.close()
+  })
+
+  it('speaks each sentence as one marked line and one response, never two responses at once', async () => {
+    installApi('')
+    const { session, socket } = await connect(handlers(), 'elevenlabs-live')
+    session.speak('call_1', 'Hestia, contemporary American.')
+    session.speak('call_1', 'Which one would you like?')
+
+    expect(said(socket)).toEqual(['[Say to the user] Hestia, contemporary American.'])
+    expect(socket.sent.at(-1)).toEqual({ type: 'response.create' })
+    expect(forced(socket)).toEqual([])
+    socket.receive({ type: 'response.created' })
+    socket.receive({ delta: 'Hestia', type: 'response.output_audio_transcript.delta' })
+    socket.receive({ type: 'response.done' })
+    expect(said(socket)).toEqual([
+      '[Say to the user] Hestia, contemporary American.',
+      '[Say to the user] Which one would you like?'
+    ])
+    expect(socket.sent.filter(event => event.type === 'response.create')).toHaveLength(2)
+    session.close()
   })
 })

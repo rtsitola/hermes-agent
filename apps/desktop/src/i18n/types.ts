@@ -3155,6 +3155,9 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     voiceEngineAutoPicked: (engine: string) => string
     voiceEngineGrokLive: string
     voiceEngineGrokLiveNeedsKey: string
+    voiceEngineElevenLabsLive: string
+    voiceEngineElevenLabsLiveNeedsKey: string
+    voiceEngineElevenLabsLiveShort: string
     voiceEngineGrokLiveShort: string
     voiceDictation: string
     speakReplies: string

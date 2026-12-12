@@ -20,7 +20,7 @@ import { hermesApi } from '@/hermes'
  */
 
 /** The live (speech-to-speech) engines — `speech/voice/live_engines.py::LIVE_ENGINES`. */
-export const LIVE_ENGINE_MODES = ['gpt-live', 'grok-live', 'gemini-live'] as const
+export const LIVE_ENGINE_MODES = ['gpt-live', 'grok-live', 'gemini-live', 'elevenlabs-live'] as const
 
 export type LiveEngineMode = (typeof LIVE_ENGINE_MODES)[number]
 
