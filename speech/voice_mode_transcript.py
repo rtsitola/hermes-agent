@@ -28,16 +28,77 @@ WHISPER_HALLUCINATIONS = {
     "amara.org", "www.mooji.org", "ご視聴ありがとうございました",
 }
 
+# Markers that survive word-level drift in the same hallucination: Whisper emits the
+# subtitle credit as "Sous-titres réalisés par la communauté Amara.org", "… d'Amara.org",
+# "Subtitles by the Amara.org community", … Matched as substrings because no real request
+# contains a subtitle-credit domain or the full credit phrase.
+_HALLUCINATION_MARKERS = (
+    "amara.org",
+    "mooji.org",
+    "sous-titres réalisés par la communauté",
+    "subtitles by the amara",
+    "sottotitoli creati dalla comunità",
+    "untertitel von stephanie geiges",
+)
+
+# Near-verbatim variant of a listed hallucination (character-level similarity). One
+# dropped apostrophe or a capitalized domain must not let the phrase reach the agent.
+_HALLUCINATION_SIMILARITY_THRESHOLD = 0.9
+# Whole-string similarity only runs on short transcripts: a long genuine utterance and a
+# short known phrase never score this high, and skipping it keeps the check cheap.
+_MAX_HALLUCINATION_WORDS = 14
+_MIN_HALLUCINATION_CHARS_FOR_SIMILARITY = 6
+
+_APOSTROPHE_RE = re.compile(r"['\u2018\u2019\u02bc`\u00b4]")
+_WS_RE = re.compile(r"\s+")
+_SURROUNDING_PUNCTUATION = ".,!?;: \t\n\r\"«»()[]-–—"
+
+
+def _hallucination_key(text: str) -> str:
+    """Normalize a transcript for hallucination matching: lowercase, apostrophes removed
+    (d'amara / d’amara -> damara), whitespace collapsed, surrounding punctuation dropped.
+
+    Apostrophes are the main single-character drift between Whisper variants, so dropping
+    them makes a variant match its listed form instead of leaking through as user speech.
+    """
+    cleaned = _APOSTROPHE_RE.sub("", (text or "").strip().lower())
+    cleaned = cleaned.strip(_SURROUNDING_PUNCTUATION)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+_HALLUCINATION_KEYS = frozenset(_hallucination_key(p) for p in WHISPER_HALLUCINATIONS if _hallucination_key(p))
+_MARKER_KEYS = tuple(_hallucination_key(m) for m in _HALLUCINATION_MARKERS if _hallucination_key(m))
+# Similarity targets are multi-word only: a single-word entry ("bye", "sous-titres") would
+# otherwise near-match any short genuine utterance that merely contains it.
+_SIMILARITY_TARGETS = frozenset(k for k in _HALLUCINATION_KEYS if len(k.split()) >= 2)
+
 # Repetitive hallucinations (e.g. "Thank you. Thank you. Thank you.")
 _HALLUCINATION_REPEAT_RE = re.compile(r'^(?:thank you|thanks|bye|you|ok|okay|the end|\.|\s|,|!)+$',
                                       flags=re.IGNORECASE)
 
 
 def is_whisper_hallucination(transcript: str) -> bool:
-    """Check if a transcript is a known Whisper hallucination on silence."""
+    """Check if a transcript is a known Whisper hallucination on silence.
+
+    Matching is layered so a variant of a listed phrase cannot slip through as user speech:
+    exact (normalized) match, then a marker substring, then character-level similarity for
+    short near-verbatim variants.
+    """
     cleaned = transcript.strip().lower()
-    return (not cleaned or cleaned.rstrip('.!') in WHISPER_HALLUCINATIONS
-            or bool(_HALLUCINATION_REPEAT_RE.match(cleaned)))
+    if not cleaned or _HALLUCINATION_REPEAT_RE.match(cleaned):
+        return True
+    key = _hallucination_key(cleaned)
+    if not key or key in _HALLUCINATION_KEYS:
+        return True
+    if any(marker in key for marker in _MARKER_KEYS):
+        return True
+    if (len(key) < _MIN_HALLUCINATION_CHARS_FOR_SIMILARITY
+            or len(key.split()) > _MAX_HALLUCINATION_WORDS):
+        return False
+    return any(
+        difflib.SequenceMatcher(None, key, known).ratio() >= _HALLUCINATION_SIMILARITY_THRESHOLD
+        for known in _SIMILARITY_TARGETS
+    )
 
 
 DEFAULT_VOICE_STOP_PHRASES = ("stop",)

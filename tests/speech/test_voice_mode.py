@@ -535,6 +535,29 @@ class TestWhisperHallucinationFilter:
         assert is_whisper_hallucination("Thank you for your help with the project.") is False
         assert is_whisper_hallucination("Can you explain this code?") is False
 
+    def test_amara_subtitle_credit_variants(self):
+        """Whisper's subtitle-credit hallucination drifts by an apostrophe and a capital.
+
+        The listed entry is the elided form ("d'amara.org"); the variant without it used to
+        leak through as user speech because matching was strict whole-string equality.
+        """
+        from speech.voice_mode_transcript import is_whisper_hallucination
+
+        assert is_whisper_hallucination("Sous-titres réalisés par la communauté Amara.org") is True
+        assert is_whisper_hallucination("Sous-titres réalisés par la communauté d'Amara.org") is True
+        assert is_whisper_hallucination("Sous-titres réalisés par la communauté d’Amara.org") is True
+        assert is_whisper_hallucination("sottotitoli creati dalla comunità Amara.org") is True
+        assert is_whisper_hallucination("Subtitles by the Amara.org community") is True
+        assert is_whisper_hallucination("Amara.org") is True
+
+    def test_talking_about_subtitles_is_not_filtered(self):
+        from speech.voice_mode_transcript import is_whisper_hallucination
+
+        assert is_whisper_hallucination("Les sous-titres de cette vidéo sont mal synchronisés.") is False
+        assert is_whisper_hallucination("Tu sais où sont les logs de ce que je dis ?") is False
+        assert is_whisper_hallucination("Je dois relire le contrat demain matin.") is False
+        assert is_whisper_hallucination("stop") is False  # a stop phrase is handled elsewhere
+
 
 # ============================================================================
 # play_audio_file
