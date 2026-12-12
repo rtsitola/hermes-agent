@@ -313,6 +313,7 @@ export function useComposerVoice({
     enabled: voiceConversationActive && activeLiveMode !== null,
     mode: activeLiveMode ?? 'gpt-live',
     onFatalError: () => setVoiceConversationActive(false),
+    onReconnect: () => setVoiceConversationActive(true),
     onInterrupt,
     onStopWord: () => setVoiceConversationActive(false),
     onSteer: onSteer ? text => onSteer(text, 'interrupt') : undefined,
